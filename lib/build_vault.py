@@ -16,27 +16,32 @@
              sections=[("📜 原文", "..."), ("💬 白话", "..."),
                        ("🎯 核心", "..."), ("🔧 现代拆解", "...")],
              links={"关联概念": ["道法自然"]},
-             nav=["道德经·总索引", "第02章"],
+             nav=["第02章"],
              tags=["道法自然"]),
-        # ... 更多卡片
     ]
 
     build_vault(
-        base_dir="/Users/x/Documents/Obsidian Vault/读书笔记/道德经",
+        base_dir="/path/to/vault/道德经",
         book_title="道德经",
         index_name="道德经·总索引",
         cards=cards,
         index_intro="《道德经》｜老子 ｜ 81章 + 6概念卡",
-        index_sections=[("📖 章节卡", [...]), ...],   # 见 build_index 说明
+        index_sections=[("📖 章节卡", [...]), ...],
         cross_links=["与《纳瓦尔宝典》...：[[减少自我]] ↔ [[第08章]]"],
         source_note="原文采用通行王弼本，学术引用请以权威校订本为准。",
     )
+
+build_vault() 的常用可选参数：
+    dry_run=True         只打印将写入的文件清单，不落盘
+    overwrite=False      已存在的卡片不覆盖，并统计跳过数量
+    check_duplicates=True 默认开启；卡片名重复时抛 ValueError（词条双链锚点必须唯一）
 
 一切基于不可变数据：Card 是只读的数据类，函数返回新字符串而不修改入参。
 """
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -69,14 +74,46 @@ def render_links(names) -> str:
     return "、".join(f"[[{n}]]" for n in names) if names else "（无）"
 
 
+def _needs_quote(v: str) -> bool:
+    if v == "":
+        return True
+    if v != v.strip():
+        return True
+    low = v.lower()
+    if low in {"null", "true", "false", "yes", "no", "on", "off", "~"}:
+        return True
+    if re.match(r"^[-+]?\d+(\.\d+)?$", v):
+        return True
+    if re.match(r"^[&*!|>\"'%@`{}[\],\#]", v):
+        return True
+    if ": " in v or v.endswith(":"):
+        return True
+    if "\n" in v or "\r" in v:
+        return True
+    return False
+
+
+def _yaml_scalar(v) -> str:
+    """把 frontmatter 值渲染为安全的 YAML 标量。"""
+    if isinstance(v, (list, tuple)):
+        items = [str(x) for x in v]
+        return "[" + ", ".join(_yaml_scalar(x) for x in items) + "]"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    s = str(v)
+    if _needs_quote(s):
+        escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return s
+
+
 def _render_frontmatter(fm: Optional[dict]) -> str:
     if not fm:
         return ""
     lines = ["---"]
     for k, v in fm.items():
-        if isinstance(v, (list, tuple)):
-            v = "[" + ", ".join(str(x) for x in v) + "]"
-        lines.append(f"{k}: {v}")
+        key = str(k)
+        lines.append(f"{key}: {_yaml_scalar(v)}")
     lines.append("---\n")
     return "\n".join(lines)
 
@@ -144,35 +181,66 @@ def build_index(index_name: str, intro: str, sections, cross_links=None,
 
 def build_vault(base_dir, book_title, index_name, cards,
                 index_intro, index_sections,
-                cross_links=None, source_note=None, index_body=None):
+                cross_links=None, source_note=None, index_body=None,
+                dry_run=False, overwrite=True, check_duplicates=True):
     """
     生成整个 vault：创建目录、写每张卡片、写总索引，最后打印统计。
 
-    index_body: 可选，若提供则直接作为总索引正文（跳过 build_index），
-                用于调用方想完全自定义索引的情况。
+    dry_run=True 时只打印将写入的文件，不落盘。
+    overwrite=False 时跳过已存在的卡片文件（总索引始终覆盖写入）。
+    check_duplicates=True 时，卡片名重复会抛 ValueError（词条双链锚点必须唯一）。
     """
-    os.makedirs(base_dir, exist_ok=True)
+    # 双链锚点唯一性校验
+    if check_duplicates:
+        seen = {}
+        for card in cards:
+            key = card.name.strip()
+            if key in seen:
+                raise ValueError(
+                    f"卡片名重复：'{key}' 已由文件夹 {seen[key]!r} 使用，"
+                    f"无法与文件夹 {card.folder!r} 并存（双链锚点必须唯一）"
+                )
+            seen[key] = card.folder
 
-    # 按需创建子文件夹
+    # 统计（不落盘时也输出）
+    counts = {}
+    for card in cards:
+        counts[card.folder or "（根目录）"] = counts.get(card.folder or "（根目录）", 0) + 1
+
+    todo = []
+    for card in cards:
+        target_dir = os.path.join(base_dir, card.folder) if card.folder else base_dir
+        todo.append((target_dir, f"{card.name}.md", render_card(card, index_name)))
+
+    if index_body is None:
+        index_body = build_index(index_name, index_intro, index_sections,
+                                 cross_links, source_note)
+    index_path = os.path.join(base_dir, f"{index_name}.md")
+    skipped = 0
+
+    if dry_run:
+        print(f"[dry-run] 将生成 vault：{base_dir}")
+        for _dir, fname, text in todo:
+            print(f"  {os.path.join(_dir, fname)}  ({len(text)} 字符)")
+        print(f"  {index_path}  ({len(index_body)} 字符)")
+        return base_dir
+
+    os.makedirs(base_dir, exist_ok=True)
     folders = {c.folder for c in cards if c.folder}
     for f in sorted(folders):
         os.makedirs(os.path.join(base_dir, f), exist_ok=True)
 
-    # 写卡片
-    counts = {}
-    for card in cards:
-        text = render_card(card, index_name)
-        target_dir = os.path.join(base_dir, card.folder) if card.folder else base_dir
-        path = os.path.join(target_dir, f"{card.name}.md")
+    for _dir, fname, text in todo:
+        path = os.path.join(_dir, fname)
+        if not overwrite and os.path.exists(path):
+            skipped += 1
+            print(f"  ⏭️ 跳过已存在：{path}")
+            continue
+        os.makedirs(_dir, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)
-        counts[card.folder or "（根目录）"] = counts.get(card.folder or "（根目录）", 0) + 1
 
-    # 写总索引
-    if index_body is None:
-        index_body = build_index(index_name, index_intro, index_sections,
-                                 cross_links, source_note)
-    with open(os.path.join(base_dir, f"{index_name}.md"), "w", encoding="utf-8") as fh:
+    with open(index_path, "w", encoding="utf-8") as fh:
         fh.write(index_body)
 
     # 统计
@@ -182,4 +250,6 @@ def build_vault(base_dir, book_title, index_name, cards,
     print(f"  总索引: {index_name}.md")
     total = sum(counts.values()) + 1
     print(f"  合计 {total} 个文件")
+    if skipped:
+        print(f"  跳过 {skipped} 个已存在文件（overwrite=False）")
     return base_dir

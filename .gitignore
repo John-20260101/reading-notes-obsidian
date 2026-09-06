@@ -1,4 +1,4 @@
-scripts/__pycache__/
 .DS_Store
 *.pyc
 __pycache__/
+examples/
