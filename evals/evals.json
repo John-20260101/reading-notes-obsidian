@@ -1,7 +1,7 @@
 {
   "skill_name": "reading-notes-obsidian",
-  "version": 2,
-  "grading": "每个 eval 带 rubric（must_identify / must_not_claim）。用于 LLM-as-judge；确定性 smoke test 可直接校验 build_vault 输出：文件数、总索引存在、[[双链]]语法、frontmatter 可被 YAML 解析、无重名卡。",
+  "version": 3,
+  "grading": "每个 eval 带 rubric（must_identify / must_not_claim），用于 LLM-as-judge；确定性回归由 `python3 evals/run_smoke.py` 负责（YAML 往返、路径安全、双链完整性、跨书同名、dry_run/merge、link_audit、库级 MOC）。新增行为：生成后必跑 link_audit 并汇报自检结果。",
   "evals": [
     {
       "id": 1,
@@ -93,6 +93,73 @@
         "must_not_claim": [
           "凭书名直接生成完整拆书卡片",
           "编造章节名或原文金句"
+        ]
+      }
+    },
+    {
+      "id": 6,
+      "name": "systemology-thinking-models",
+      "prompt": "帮我拆解《系统之美》，我想要能直接用的模型卡片",
+      "rubric": {
+        "must_identify": [
+          "书型判断为「理论/思维模型」",
+          "总索引 + 主题卡(MOC) + 概念卡 + 专题卡（陷阱卡/杠杆点卡等）",
+          "专题卡给出「结构机制 / 现实例子 / 解药」而不只是解释概念",
+          "用脚本生成，并在生成后跑 link_audit 报告断链与跨书同名",
+          "若库内《复杂》《系统论》已有同名卡（自组织、涌现），提示双链歧义并给消歧方案"
+        ],
+        "must_not_claim": [
+          "把《系统之美》判断为章节体经典或小说",
+          "只复述概念而不给「怎么用/怎么避」"
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "name": "quick-skeleton-mode",
+      "prompt": "先别急着写全文，给我《置身事内》的读书笔记大纲就行",
+      "rubric": {
+        "must_identify": [
+          "进入「快速骨架」模式而非标准全本",
+          "产出总索引（含章节表）+ 主卡骨架 + 少量概念卡骨架",
+          "明确说明这是骨架、哪些字段待精读后补",
+          "不编造具体数据与原文金句"
+        ],
+        "must_not_claim": [
+          "把骨架当成品交付而不说明",
+          "编造书中具体案例细节"
+        ]
+      }
+    },
+    {
+      "id": 8,
+      "name": "flomo-degrade",
+      "prompt": "把《原子习惯》做成但我用的是 flomo，不想要 [[]] 和那些属性块",
+      "rubric": {
+        "must_identify": [
+          "确认目标工具为 flomo（非 Obsidian）",
+          "去掉 [[双链]] 与 YAML frontmatter，输出扁平 Markdown / 待办式注释",
+          "保留 RIA 行动结构（A2 可执行）"
+        ],
+        "must_not_claim": [
+          "仍然输出 Obsidian frontmatter 与双链",
+          "保留无法在 flomo 渲染的语法"
+        ]
+      }
+    },
+    {
+      "id": 9,
+      "name": "post-gen-audit-mandatory",
+      "prompt": "帮我给《人类简史》补几张概念卡，加到已有笔记库",
+      "rubric": {
+        "must_identify": [
+          "识别这是对已有库的增量补充，用 overwrite=False / index_mode=merge",
+          "生成后跑 link_audit，并报告断链/同名卡/幻影双链结论",
+          "新卡的跨书双链去已有库中核对是否存在，不凭空写"
+        ],
+        "must_not_claim": [
+          "覆盖已有总索引导致手工笔记丢失",
+          "声称已校验但未实际运行审计"
         ]
       }
     }

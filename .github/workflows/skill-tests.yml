@@ -1,0 +1,47 @@
+name: skill-tests
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # PyYAML 只用于让 YAML 往返断言真正生效；缺失时测试会自动降级为结构检查
+      - name: Install PyYAML
+        run: python -m pip install --quiet pyyaml
+
+      - name: Run deterministic regression suite
+        run: python evals/run_smoke.py -v
+
+      - name: Compile-check every generation script
+        run: python -m py_compile lib/*.py evals/*.py examples/*.py
+
+      - name: Docs must not reference missing files
+        run: |
+          python - <<'PY'
+          import os, re, sys
+          missing = []
+          for doc in ("SKILL.md", "README.md", "references/book-types.md"):
+              if not os.path.exists(doc):
+                  continue
+              text = open(doc, encoding="utf-8").read()
+              for ref in re.findall(r"(?:lib|references|evals)/[A-Za-z0-9_\-]+\.(?:py|md|json)", text):
+                  if not os.path.exists(ref):
+                      missing.append(f"{doc} -> {ref}")
+          if missing:
+              print("文档引用了不存在的文件：")
+              for m in missing:
+                  print("  -", m)
+              sys.exit(1)
+          print("文档引用检查通过")
+          PY
