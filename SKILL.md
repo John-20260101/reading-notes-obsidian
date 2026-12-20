@@ -1,5 +1,9 @@
 ---
 name: reading-notes-obsidian
+slug: reading-notes-obsidian
+displayName: Obsidian 读书笔记卡片库
+version: 1.0.0
+summary: 把整本书拆成可在 Obsidian 中复用、可校验、可跨书联结的结构化读书笔记卡片网络。
 description: >-
   把一整本书（经典 / 致用畅销书 / 思维模型 / 政策报告 / 小说）拆成结构化读书笔记、拆书笔记或知识卡片库，
   产出可直接在 Obsidian 打开、带双链与关系图谱的卡片网络（也可降级为 flomo / 纯 Markdown）。
@@ -7,6 +11,9 @@ description: >-
   或希望笔记能落地指导行动。典型说法：「拆《书名》」「给《书名》做读书笔记」「把《书名》做成卡片/笔记网络」。
   只要意图是把整本书系统整理成可复用的笔记就用本技能，书型自动判断并匹配卡片结构、用脚本一次性生成整个 vault。
   不要用于：只看剧情梗概或大意、压缩/摘要单份文档、润色文章、格式转换（如 epub 转 txt）、查询 Obsidian 插件语法。
+tags: [读书笔记, Obsidian, 知识管理, 卡片盒, Zettelkasten]
+license: MIT
+homepage: https://github.com/John-20260101/reading-notes-obsidian
 ---
 
 # 读书笔记 · Obsidian 卡片生成
@@ -45,11 +52,12 @@ description: >-
 默认写到 `~/Documents/Obsidian Vault/读书笔记/<书名>/`，与已有的书同级、各自独立成子文件夹。
 **目录优先级**：
 
-1. 环境变量 `READING_NOTES_OBSIDIAN_OUTPUT_DIR`（存在且可写时优先）
-2. 用户明确指定的路径
+1. 用户明确指定的路径
+2. 环境变量 `READING_NOTES_OBSIDIAN_OUTPUT_DIR` 指定的**读书笔记库根目录**，脚本再追加净化后的 `<书名>`
 3. 默认 `~/Documents/Obsidian Vault/读书笔记/<书名>/`
 
-目录不存在就创建。同一个"读书笔记"库下多本书共存，双链按笔记名解析，跨书跳转天然可用。
+用 `lib/build_vault.py` 的 `resolve_output_dir(book_title, requested=...)` 统一解析，不要在生成脚本里
+复制优先级逻辑。书名会按文件名规则净化；总索引名和卡片锚点含非法字符时会在写盘前报错。
 
 ⚠️ **库根很关键**：若用户真正的 Obsidian 库根是上层目录（如 `~/Documents/Obsidian Vault`），
 那么 `[[人物卡/天罡/宋江]]` 这类**相对文件夹**的路径式链接会全部失效。跨书/跨目录引用优先用**纯文件名**。
@@ -88,12 +96,19 @@ frontmatter 键怎么取，读 `references/frontmatter-schema.md`，别自创同
 
 ## 命名与双链规则
 
-- **文件名 = 双链锚点**，全库唯一。章节卡用零填充编号（`第01章`）保证排序。
+- **文件名 = 双链锚点**，全库唯一。`Card(scope="book")` 是默认值，生成器自动把逻辑名
+  `第01章` 落成 `书名·第01章`；索引里的 `[[第01章]]` 也会同步改写为唯一锚点。
+- **跨书复用的永久概念只建一张**：用 `Card(scope="global")`，指定 `library_dir` 时落到
+  库级 `概念卡/<概念>.md`，各书共同引用。只有语境或作者含义不同才建书名前缀的不同卡。
+- **不要批量改名现有库**：先运行 `python3 lib/link_audit.py <库> --migration-plan`，
+  逐个确认迁移映射后再由用户明确执行。传入 `library_dir` 时，生成器若发现当前书存在旧锚点，
+  默认拒绝并排写入。
 - **不要用路径做链接**：写 `[[宋江]]`，不要写 `[[人物卡/天罡/宋江]]`（除非你确认库根就是那本书）。
 - **卡名禁用 `\ / | [ ] # ^ : * ? " < >`**——这些字符会让文件名或双链语法失效。
-- **跨书同名卡必须限定**：库内已有同名卡时，用 `[[书·总索引]]` 或 `aliases` 区分，
-  否则双链歧义、关系图谱会把两个不同的概念合并成一个。
-- **别名写法是 `[[卡片名|显示名]]`，竖线前不要加反斜杠**；写 `\|` 会让整条链接失效。
+- **同名文件不能靠 `aliases` 消歧**：必须使用唯一文件名。书内卡片默认加 `<书名>·`，
+  真正的全库概念卡放在 `概念卡/`；不要写 `[[书/卡名]]` 这种相对书目录的路径。
+- **别名按 Markdown 语境写**：普通正文用 `[[卡片名|显示名]]`；Markdown 表格单元格内用
+  `[[卡片名\|显示名]]`，否则竖线会拆列。生成时用 `format_wikilink(..., in_table=True)`。
 
 ## 准确性关卡
 
@@ -102,7 +117,9 @@ frontmatter 键怎么取，读 `references/frontmatter-schema.md`，别自创同
 1. **先取原文**：用当前环境可用的联网/检索/文件读取工具抓官方来源（如 gov.cn、官方新闻稿）。若被反爬或
    无正文，请用户提供官方链接或把正文贴给你。**拿不到原文就不要生成含具体数字的卡片**——可以只搭框架并把数字位标注"【待核实：以官方原文为准】"。
 2. **数字只来自原文**：所有指标、金额、比例、时间节点逐条对照原文，不猜、不凑、不用记忆里的旧数。
-3. **标注类型与来源**：政策指标区分"约束性/预期性"等原文分类；总索引和每张指标卡都放官方链接 + "以官方原文为准"提示。
+3. **标注类型与来源**：政策指标区分"约束性/预期性"等原文分类；每张指标卡必须填写
+   `来源`、`原文标题`、`原文定位`、`核验日期`、`核验状态`。已核验卡不得保留“待核实”占位符；
+   原文尚不可比对时写 `待人工核验`，不能把占位框架报成已核验。
 4. **落地转化 ≠ 断言**：政策→个人/企业的转化是学习性解读，注明不构成投资/法律建议。
 
 这一关是本 skill 的信任底线。宁可少生成，也不编造。
@@ -124,12 +141,17 @@ frontmatter 键怎么取，读 `references/frontmatter-schema.md`，别自创同
 ```python
 import os
 import sys
-sys.path.insert(0, os.path.join("/Users/johnsmacbook/.agents/skills/reading-notes-obsidian", "lib"))
-from build_vault import Card, build_vault
+
+SKILL_DIR = os.environ.get(
+    "READING_NOTES_SKILL_DIR",
+    os.path.expanduser("~/.agents/skills/reading-notes-obsidian"),
+)
+sys.path.insert(0, os.path.join(SKILL_DIR, "lib"))
+from build_vault import Card, build_vault, resolve_output_dir
 
 cards = [
     Card(folder="章节卡", name="第01章",
-         frontmatter={"章号": 1, "类型": "章节卡"},
+         frontmatter={"章号": 1, "类型": "章节卡", "书": "道德经"},
          sections=[("📜 原文", "道可道，非常道……"),
                    ("💬 白话", "能说清的道就不是永恒的道……"),
                    ("🎯 核心", "**道不可言说，有无同源。**"),
@@ -137,7 +159,7 @@ cards = [
          links={"关联概念": ["道法自然"]},
          nav=["第02章"],
          tags=["道法自然"], aliases=["道德经第一章"]),
-    Card(folder="概念卡", name="道法自然",
+    Card(folder="概念卡", name="道法自然", scope="global",
          frontmatter={"类型": "概念卡（永久卡）"},
          sections=[("一句话", "**万物自有本然规律，顺之则昌。**"),
                    ("详解", "……")],
@@ -145,8 +167,7 @@ cards = [
          tags=["核心概念"]),
 ]
 
-out_dir = os.environ.get("READING_NOTES_OBSIDIAN_OUTPUT_DIR") \
-    or os.path.expanduser("~/Documents/Obsidian Vault/读书笔记/道德经")
+out_dir = resolve_output_dir("道德经")
 
 report = build_vault(
     base_dir=out_dir,
@@ -173,10 +194,13 @@ print(report.ok, report.unresolved_links, report.duplicates)
 | `library_dir` | 给出库根后，自动校验跨书双链、检测跨书同名卡 |
 | `known_titles` | 额外的合法双链目标（别的书的卡名/索引名），避免误报断链 |
 | `strict=True` | 有断链/重名时直接抛错，适合"必须干净"的场合 |
-| `index_mode="merge"` | 总索引合并写入，保留已有的「跨书联结」「手工笔记」小节 |
-| `overwrite=False` | 已存在的卡片不覆盖，只补新增的 |
+| `overwrite=False`（默认） | 已存在卡片不覆盖；只有显式 `True` 才替换 |
+| `index_mode="merge"`（默认） | 保留手工区，并合并旧、新跨书联结；只有显式 `"overwrite"` 才整页替换 |
 | `dry_run=True` | 只打印将写入的文件清单，不落盘 |
 | `tags_in_body=True` | 额外在卡片底部渲染 `#标签`（默认只写进 frontmatter，Dataview 可查） |
+
+生成器先完成路径、schema、链接和重名预检，再暂存全部文件并原子替换；失败会恢复已替换文件。
+总索引用 `reading-notes:generated` 与 `reading-notes:manual` 标记隔离生成内容和用户笔记。
 
 生成脚本属于**内容产物**：放在用户工作区或 `examples/`，不要塞回 `lib/`。
 仓库里 `examples/` 默认被 gitignore，只有 `generate_hackers_and_painters.py` 作为样例被跟踪。
@@ -192,13 +216,17 @@ LIB="$HOME/Documents/Obsidian Vault/读书笔记"
 # 1) 链接体检：断链 / 路径式链接 / 幻影双链 / 跨书同名卡 / frontmatter 错误
 python3 "$SKILL/lib/link_audit.py" "$LIB"          # 人读
 python3 "$SKILL/lib/link_audit.py" "$LIB" --json   # 机读
+python3 "$SKILL/lib/link_audit.py" "$LIB" --migration-plan  # 只列迁移建议
 
 # 2) 刷新库级总索引（按书型分组 + 跨书共享概念）
 python3 "$SKILL/lib/build_library_moc.py" "$LIB" --dry-run   # 先看
 python3 "$SKILL/lib/build_library_moc.py" "$LIB"             # 再写
 ```
 
-- `link_audit.py` **默认只读**；`--fix-backticks` 才会改写文件（把散文里的裸 `[[双链]]` 包成反引号）。
+- `link_audit.py` **默认只读**；`--fix-backticks` 才会改写文件（把散文里的裸 `[[双链]]` 包成反引号），
+  且遵守 `--book` 范围、跳过行内代码与围栏代码块。`--json` 只输出可解析的 JSON。
+- 审计会检查 `类型`、`书`、章节编号单位、tags/aliases 类型和政策来源字段。`ok` 覆盖报告
+  承诺的所有检查；总索引也必须带规范 frontmatter。
 - 报告里出现 `path_local_only` 时，说明那些链接只有在"把书目录单独当库打开"时才有效，
   在真实库根下是断的——应改成纯文件名。
 - 生成新书后**至少跑一次** `link_audit.py`，把结论写进给用户的汇报里。

@@ -1,6 +1,8 @@
 # Reading Notes Obsidian 🧠🗂️
 
 > 把一本书拆成结构化读书笔记 / 知识卡片库（Obsidian vault）的 Agent Skill。
+>
+> 当前版本：`v1.0.0`
 
 对书籍、报告、文章做「检视 → 卡牌化 → 双链 → 跨书联结」，生成可直接用 Obsidian 打开的 Markdown 卡片网络。目标不是"抄书"，而是**拆解、内化、变成可复用可行动的笔记**。
 
@@ -12,7 +14,9 @@
 - **准确性关卡** — 政策/报告数字只来自官方原文，拿不到原文就标 `【待核实：以官方原文为准】`
 - **版权边界** — 现代版权书以转述和短摘录为主，不整章复刻原文
 - **脚本生成** — `lib/build_vault.py` 统一落盘，可重跑、可校验
-- **生成后自检** — `lib/link_audit.py` 查断链 / 路径式链接 / 幻影双链 / 跨书同名卡
+- **默认保护已有笔记** — 卡片默认不覆盖；总索引合并生成区、手工区和旧跨书联结；写入失败可回滚
+- **全库唯一锚点** — 书内卡片自动加 `<书名>·`，跨书概念落到唯一 `概念卡/`，不再靠同名文件加别名
+- **生成后自检** — 同一 Markdown 解析器查断链、代码块误报、表格别名、路径式链接、同名文件和 schema
 - **库级总索引** — `lib/build_library_moc.py` 把 40+ 本书按书型组织成一张总书库 MOC
 
 ## 使用方法
@@ -32,9 +36,11 @@
 
 默认 `~/Documents/Obsidian Vault/读书笔记/<书名>/`，目录不存在会自动创建。优先级：
 
-1. 环境变量 `READING_NOTES_OBSIDIAN_OUTPUT_DIR`
-2. 用户指定路径
-3. 默认路径
+1. 用户明确指定的路径
+2. 环境变量 `READING_NOTES_OBSIDIAN_OUTPUT_DIR` 指定的库根，脚本自动追加 `<书名>`
+3. 默认库根 `~/Documents/Obsidian Vault/读书笔记/`
+
+生成脚本统一调用 `resolve_output_dir(book_title, requested=...)`。
 
 ### 输出语言
 
@@ -63,6 +69,7 @@ reading-notes-obsidian/
 │   └── frontmatter-schema.md       # frontmatter 键统一表
 ├── lib/
 │   ├── build_vault.py              # 可复用 vault 生成库
+│   ├── obsidian_rules.py           # 生成器与体检器共用的命名、链接、schema 规则
 │   ├── link_audit.py               # 库级链接体检（默认只读）
 │   └── build_library_moc.py        # 库级总索引生成
 ├── examples/                       # 一次性书稿生成脚本（默认不提交）
@@ -89,12 +96,13 @@ git clone https://github.com/John-20260101/reading-notes-obsidian.git ~/.claude/
 ## 开发
 
 ```bash
-# 确定性回归测试（零依赖，CI 也跑这个）
+# 确定性回归测试（无强制第三方依赖；CI 另装 PyYAML 跑完整 YAML 校验）
 python3 evals/run_smoke.py -v
 
 # 库级体检
 python3 lib/link_audit.py ~/Documents/Obsidian\ Vault/读书笔记
 python3 lib/link_audit.py ~/Documents/Obsidian\ Vault/读书笔记 --json
+python3 lib/link_audit.py ~/Documents/Obsidian\ Vault/读书笔记 --migration-plan
 
 # 刷新库级总索引
 python3 lib/build_library_moc.py ~/Documents/Obsidian\ Vault/读书笔记 --dry-run
@@ -105,9 +113,10 @@ python3 lib/build_library_moc.py ~/Documents/Obsidian\ Vault/读书笔记 --dry-
 - 改生成逻辑：编辑 `lib/build_vault.py`
 - 改评测：编辑 `evals/evals.json` 与 `evals/run_smoke.py`
 
-`build_vault()` 关键参数：`library_dir`（跨书校验）、`known_titles`（合法跨书目标）、
-`strict`（有断链就抛错）、`index_mode`（`merge` 保留手工小节）、`dry_run`、
-`overwrite=False`（增量补充）。返回 `BuildReport`（str 子类，值等于 base_dir）。
+`build_vault()` 关键参数：`library_dir`（跨书校验与全局概念根）、`known_titles`、
+`strict`、`index_mode="merge"`（默认）、`overwrite=False`（默认）、`dry_run`。
+书内 `Card` 默认 `scope="book"`；共享永久概念用 `scope="global"`。返回 `BuildReport`
+（str 子类，值等于 base_dir），额外报告链接、重名、schema 和旧锚点迁移。
 完整说明见 `lib/build_vault.py` 顶部 docstring。
 
 ## 许可证

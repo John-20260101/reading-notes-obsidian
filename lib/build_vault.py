@@ -1,106 +1,85 @@
 # -*- coding: utf-8 -*-
-"""
-可复用的 Obsidian 读书笔记 vault 生成库。
-
-设计理念：把「拆书 → Obsidian 卡片」中每次都相同的样板（frontmatter、
-双链渲染、总索引 MOC、目录创建、统计输出）固化在这里，让每本书的生成脚本
-只需准备「内容数据」并调用 build_vault()，而不必重写样板。
-
-用法（在为某本书写的生成脚本里）：
-
-    from build_vault import Card, build_vault
-
-    cards = [
-        Card(folder="章节卡", name="第01章",
-             frontmatter={"章号": 1, "类型": "章节卡"},
-             sections=[("📜 原文", "..."), ("💬 白话", "..."),
-                       ("🎯 核心", "..."), ("🔧 现代拆解", "...")],
-             links={"关联概念": ["道法自然"]},
-             nav=["第02章"],
-             tags=["道法自然"]),
-    ]
-
-    build_vault(
-        base_dir="/path/to/vault/道德经",
-        book_title="道德经",
-        index_name="道德经·总索引",
-        cards=cards,
-        index_intro="《道德经》｜老子 ｜ 81章 + 6概念卡",
-        index_sections=[("📖 章节卡", [...]), ...],
-        cross_links=["与《纳瓦尔宝典》...：[[减少自我]] ↔ [[第08章]]"],
-        source_note="原文采用通行王弼本，学术引用请以权威校订本为准。",
-    )
-
-build_vault() 的常用可选参数：
-    dry_run=True          只打印将写入的文件清单，不落盘
-    overwrite=False       已存在的卡片不覆盖，并统计跳过数量
-    check_duplicates=True 默认开启；本次生成内卡片名重复时抛 ValueError
-    library_dir=...       给出「读书笔记」库根目录时，会检测跨书同名卡、校验跨书双链
-    known_titles=[...]    额外的合法双链目标（如别的书的总索引名）
-    strict=True           把下列「警告」升级为 ValueError（链接悬空、跨书重名）
-    index_mode="merge"    总索引合并写入，保留已有的「跨书联结」与手工小节
-    tags_in_frontmatter=True  tags 落进 YAML（Dataview / 属性面板可见），默认开
-    tags_in_body=False        是否额外在卡片底部渲染 #标签 行（默认关，避免与属性重复）
-
-build_vault() 返回 BuildReport（str 的子类，str 值即 base_dir，因此旧脚本
-`base_dir = build_vault(...)` 的写法依然成立），额外带 .written / .skipped /
-.unresolved_links / .duplicates / .warnings，可直接用于生成后的自检与汇报。
-
-一切基于不可变数据：Card 是只读的数据类，函数返回新字符串而不修改入参。
-"""
+"""Safe, rerunnable generator for Obsidian reading-note vaults."""
 from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
-from typing import Iterable, Optional, Sequence
+import tempfile
+from dataclasses import dataclass, replace
+from typing import Iterable, Optional
+
+from obsidian_rules import (
+    canonical_book_name,
+    iter_wikilinks,
+    parse_frontmatter,
+    rewrite_wikilink_targets,
+    sanitize_component,
+    validate_folder,
+    validate_frontmatter,
+    validate_name,
+)
 
 __all__ = [
     "Card",
     "BuildReport",
-    "build_vault",
+    "atomic_write_many",
     "build_index",
+    "build_vault",
     "render_card",
     "render_links",
+    "resolve_output_dir",
     "scan_library",
 ]
 
-# [[目标]] / [[目标|别名]] / [[目标#小节]] 都要能取到「目标」本身
-_WIKILINK_RE = re.compile(r"\[\[([^\]\n|#]+)")
-# Obsidian 文件名与 Markdown 双链语法的共同禁用字符
-_UNSAFE_NAME_CHARS = set('/\\|[]#^:*?"<>')
+_MARKDOWN_LINK_RE = re.compile(r"\[\[([^\]\n|#]+)")
+_GENERATED_START = "<!-- reading-notes:generated:start -->"
+_GENERATED_END = "<!-- reading-notes:generated:end -->"
+_MANUAL_START = "<!-- reading-notes:manual:start -->"
+_MANUAL_END = "<!-- reading-notes:manual:end -->"
+_CROSS_HEADING = "## 🌏 跨书联结"
+_MANUAL_HEADING = "## 📝 手工笔记"
 
-
-# ----------------------------- 数据模型 -----------------------------
 
 @dataclass(frozen=True)
 class Card:
-    """一张卡片的完整描述。frozen=True 保证不可变，避免隐藏副作用。"""
-    folder: str = ""                         # 所属子文件夹（如 "章节卡"）；"" 表示 vault 根
-    name: str = ""                           # 卡片文件名（不含 .md），也是双链锚点
-    sections: tuple = ()                     # [(标题, 正文), ...] 有序小节
-    frontmatter: Optional[dict] = None       # YAML frontmatter 键值
-    links: Optional[dict] = None             # {"关联概念": ["A", "B"]} → 渲染为双链小节
-    nav: tuple = ()                          # 顶部导航双链锚点列表
-    tags: tuple = ()                         # 标签（不含 #）
-    aliases: tuple = ()                      # Obsidian 别名，落到 frontmatter aliases
+    """One card. Book-scoped anchors are namespaced by default."""
+
+    folder: str = ""
+    name: str = ""
+    sections: tuple = ()
+    frontmatter: Optional[dict] = None
+    links: Optional[dict] = None
+    nav: tuple = ()
+    tags: tuple = ()
+    aliases: tuple = ()
+    scope: str = "book"  # "book" or "global"
 
     def __post_init__(self):
-        # 允许调用方传 list，内部转 tuple 以维持不可变
         object.__setattr__(self, "sections", tuple(self.sections))
         object.__setattr__(self, "nav", tuple(self.nav))
         object.__setattr__(self, "tags", tuple(self.tags))
         object.__setattr__(self, "aliases", tuple(self.aliases))
+        if self.scope not in {"book", "global"}:
+            raise ValueError("Card.scope 只能是 'book' 或 'global'")
 
 
 class BuildReport(str):
-    """
-    生成结果。是 str 的子类，字符串值等于 base_dir —— 让 `d = build_vault(...)`
-    这类旧写法继续可用（d 能直接喂给 os.path.join），同时可读结构化字段。
-    """
+    """String-compatible path result with structured verification fields."""
 
-    def __new__(cls, base_dir, written=None, skipped=None, index_path=None,
-                unresolved_links=None, duplicates=None, warnings=None):
+    def __new__(
+        cls,
+        base_dir,
+        written=None,
+        skipped=None,
+        index_path=None,
+        unresolved_links=None,
+        duplicates=None,
+        warnings=None,
+        schema_errors=None,
+        schema_warnings=None,
+        provenance_issues=None,
+        migrations=None,
+    ):
         obj = super().__new__(cls, base_dir)
         obj.base_dir = base_dir
         obj.written = list(written or [])
@@ -109,452 +88,695 @@ class BuildReport(str):
         obj.unresolved_links = list(unresolved_links or [])
         obj.duplicates = list(duplicates or [])
         obj.warnings = list(warnings or [])
+        obj.schema_errors = list(schema_errors or [])
+        obj.schema_warnings = list(schema_warnings or [])
+        obj.provenance_issues = list(provenance_issues or [])
+        obj.migrations = list(migrations or [])
         return obj
 
     @property
     def ok(self) -> bool:
-        """没有任何警告时视为干净生成。"""
-        return not (self.unresolved_links or self.duplicates or self.warnings)
+        return not (
+            self.unresolved_links
+            or self.duplicates
+            or self.warnings
+            or self.schema_errors
+            or self.provenance_issues
+            or self.migrations
+        )
 
 
-# ----------------------------- YAML 渲染 -----------------------------
-
-# 会被 YAML 解析成非字符串的裸词
-_YAML_RESERVED = {"null", "~", "true", "false", "yes", "no", "on", "off", "y", "n"}
-# 出现在首字符时就必须加引号的 YAML 指示符
-_INDICATOR_START = set("&*!|>'\"%@`,]}#")
-_NUMERIC_RE = re.compile(
-    r"^[-+]?(?:\d[\d_]*)(?:\.\d+)?$"      # 2024 / 1.5 / -3
-    r"|^[-+]?\.\d+$"                       # .5
-    r"|^0x[0-9a-fA-F]+$|^0o[0-7]+$"        # 十六/八进制
-)
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
-_TIME_RE = re.compile(r"^\d[\d._]*:\d")   # 12:30 / 1:2:3（YAML 1.1 六进制陷阱）
-
-
-def _needs_quote(s: str) -> bool:
-    """判断标量是否必须加引号，否则 YAML 会截断/改写/报错。"""
-    if s == "":
-        return True
-    if s != s.strip():                       # 前后空白
-        return True
-    if "\n" in s or "\r" in s or "\t" in s:  # 多行或制表符
-        return True
-    low = s.lower()
-    if low in _YAML_RESERVED:
-        return True
-    if s[0] in _INDICATOR_START:
-        return True
-    if s[0] in "-?:" and (len(s) == 1 or s[1].isspace()):
-        return True
-    if " #" in s or s.startswith("#"):       # 「 #」之后会被当注释丢掉
-        return True
-    if ": " in s or s.endswith(":"):
-        return True
-    if _NUMERIC_RE.match(s) or _DATE_RE.match(s) or _TIME_RE.match(s):
-        return True
-    return False
+def resolve_output_dir(
+    book_title: str,
+    requested: str | None = None,
+    *,
+    environ: dict | None = None,
+    default_library: str | None = None,
+) -> str:
+    """Resolve path with explicit path > library-root env > default."""
+    if requested:
+        return os.path.abspath(os.path.expanduser(requested))
+    env = os.environ if environ is None else environ
+    library = env.get("READING_NOTES_OBSIDIAN_OUTPUT_DIR")
+    if not library:
+        library = default_library or os.path.expanduser(
+            "~/Documents/Obsidian Vault/读书笔记"
+        )
+    library = os.path.abspath(os.path.expanduser(library))
+    return os.path.join(library, sanitize_component(book_title))
 
 
-def _quote(s: str) -> str:
-    out = (s.replace("\\", "\\\\")
-            .replace('"', '\\"')
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-            .replace("\t", "\\t"))
-    return f'"{out}"'
+def _yaml_scalar_fallback(value) -> str:
+    text = str(value)
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
 
 
-def _yaml_scalar(v) -> str:
-    """把单个值渲染为安全的 YAML 标量（字符串绝不静默失真）。"""
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return repr(v) if isinstance(v, float) else str(v)
-    if v is None:
-        return "null"
-    s = str(v)
-    return _quote(s) if _needs_quote(s) else s
+def _yaml_scalar(value) -> str:
+    """Compatibility helper: always render one string scalar without ambiguity."""
+    return _yaml_scalar_fallback(value)
 
 
-def _render_frontmatter(fm: Optional[dict]) -> str:
-    """块状 YAML：列表用 `- item` 缩进写法，Obsidian 属性面板编辑体验最好。"""
-    if not fm:
+def _render_frontmatter(frontmatter: dict | None) -> str:
+    if not frontmatter:
         return ""
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
     lines = ["---"]
-    for k, v in fm.items():
-        key = _yaml_scalar(k) if _needs_quote(str(k)) else str(k)
-        if isinstance(v, (list, tuple)):
-            items = [x for x in v if x not in (None, "")]
+    for key, value in frontmatter.items():
+        if isinstance(value, (list, tuple)):
+            items = [item for item in value if item not in (None, "")]
             if not items:
                 lines.append(f"{key}: []")
-            else:
-                lines.append(f"{key}:")
-                for item in items:
-                    lines.append(f"  - {_yaml_scalar(item)}")
+                continue
+            lines.append(f"{key}:")
+            for item in items:
+                lines.append(f"  - {_yaml_scalar_fallback(item)}")
+            continue
+        if yaml is not None:
+            rendered = yaml.safe_dump(
+                {str(key): value},
+                allow_unicode=True,
+                default_flow_style=False,
+                sort_keys=False,
+            ).strip()
+            lines.append(rendered)
         else:
-            lines.append(f"{key}: {_yaml_scalar(v)}")
+            lines.append(f"{key}: {_yaml_scalar_fallback(value)}")
     lines.append("---\n")
     return "\n".join(lines)
 
 
-# ----------------------------- 渲染 -----------------------------
-
-def render_links(names) -> str:
-    """把名称列表渲染为顿号分隔的 Obsidian 双链；空列表返回 （无）。"""
-    if isinstance(names, str):
-        names = [names]
-    names = [n for n in (names or []) if n]
-    return "、".join(f"[[{n}]]" for n in names) if names else "（无）"
-
-
-def _merge_list_field(fm: dict, key: str, extra) -> None:
-    """
-    把 Card 上的 tags/aliases 并入 frontmatter 的同名键。
-
-    早先的实现是「frontmatter 已有该键就整条丢弃 Card 上的值」——那是静默丢数据：
-    调用方写了 tags=["a"]，结果卡上只剩 frontmatter 里的 tags=["b"]。
-    现在改为并集，保持原有顺序在前。
-    """
+def _merge_list_field(frontmatter: dict, key: str, extra) -> None:
     if not extra:
         return
-    existing = fm.get(key)
+    existing = frontmatter.get(key)
     if existing is None or existing == "":
-        fm[key] = list(extra)
+        frontmatter[key] = list(extra)
         return
     if isinstance(existing, str):
         existing = [existing]
     if not isinstance(existing, (list, tuple)):
-        return                      # 结构太奇怪就保持原样，不擅自改写
+        return
     merged = list(existing)
     for item in extra:
         if item not in merged:
             merged.append(item)
-    fm[key] = merged
+    frontmatter[key] = merged
 
 
-def render_card(card: Card, index_name: str,
-                tags_in_frontmatter: bool = True, tags_in_body: bool = False) -> str:
-    """把一张 Card 渲染成完整 markdown 文本（纯函数，不落盘）。"""
-    fm = dict(card.frontmatter or {})
+def render_links(names) -> str:
+    if isinstance(names, str):
+        names = [names]
+    names = [name for name in (names or []) if name]
+    return "、".join(f"[[{name}]]" for name in names) if names else "（无）"
+
+
+def render_card(
+    card: Card,
+    index_name: str,
+    tags_in_frontmatter: bool = True,
+    tags_in_body: bool = False,
+    *,
+    book_for_frontmatter: str | None = None,
+) -> str:
+    frontmatter = dict(card.frontmatter or {})
+    if book_for_frontmatter and not frontmatter.get("书"):
+        frontmatter["书"] = book_for_frontmatter
     if tags_in_frontmatter:
-        _merge_list_field(fm, "tags", list(card.tags))
-    _merge_list_field(fm, "aliases", list(card.aliases))
+        _merge_list_field(frontmatter, "tags", list(card.tags))
+    _merge_list_field(frontmatter, "aliases", list(card.aliases))
 
     parts = []
-    rendered_fm = _render_frontmatter(fm)
-    if rendered_fm:
-        parts.append(rendered_fm)
-
+    rendered = _render_frontmatter(frontmatter)
+    if rendered:
+        parts.append(rendered)
     parts.append(f"# {card.name}\n")
-
-    # 顶部导航：总是先回总索引，再接调用方给的其它锚点
     nav_anchors = []
     if index_name and index_name not in card.nav:
         nav_anchors.append(index_name)
     nav_anchors.extend(card.nav)
     if nav_anchors:
-        parts.append("> " + " ｜ ".join(f"[[{a}]]" for a in nav_anchors) + "\n")
-
+        parts.append("> " + " ｜ ".join(f"[[{anchor}]]" for anchor in nav_anchors) + "\n")
     for title, body in card.sections:
         parts.append(f"## {title}\n{body}\n")
-
     if card.links:
         for label, names in card.links.items():
             parts.append(f"## 🔗 {label}\n{render_links(names)}\n")
-
     if tags_in_body and card.tags:
-        parts.append(" ".join(f"#{t}" for t in card.tags))
-
+        parts.append(" ".join(f"#{tag}" for tag in card.tags))
     return "\n".join(parts).rstrip() + "\n"
 
 
-def build_index(index_name: str, intro: str, sections, cross_links=None,
-                source_note=None) -> str:
-    """
-    生成总索引 MOC 文本。
-
-    sections: [(小节标题, 内容行列表), ...]，内容行是已经写好的 markdown 字符串
-              （例如 "- [[第01章]] — 道可道非常道" 或一行表格）。
-    cross_links: 跨书联结行列表（每行一个 markdown 字符串）。
-    source_note: 版本/来源提醒，会放在开头 ⚠️ 处。
-    """
-    lines = [f"# {index_name}（MOC）\n", f"> {intro}\n"]
+def build_index(
+    index_name: str,
+    intro: str,
+    sections,
+    cross_links=None,
+    source_note=None,
+    *,
+    book_title: str | None = None,
+) -> str:
+    frontmatter = {
+        "类型": "总索引",
+        "书": book_title or index_name,
+    }
+    lines = [
+        _render_frontmatter(frontmatter).rstrip(),
+        _GENERATED_START,
+        f"# {index_name}（MOC）",
+        f"> {intro}",
+    ]
     if source_note:
-        lines.append(f"> ⚠️ {source_note}\n")
-
+        lines.append(f"> ⚠️ {source_note}")
     for title, rows in sections:
-        lines.append(f"## {title}\n")
-        lines.extend(rows)
-        lines.append("")
-
+        lines.extend((f"## {title}", *rows, ""))
     if cross_links:
-        lines.append("## 🌏 跨书联结\n")
-        lines.extend(cross_links)
-        lines.append("")
-        # 说明性散文里的「双链」二字必须加反引号，否则会变成指向库根同名笔记的幻影节点
-        lines.append("> 提示：多本书同处一个 Obsidian 库时，跨书双链可直接跳转，"
-                     "关系图谱会显示书与书之间的思想连接。")
-
+        lines.extend((_CROSS_HEADING, *cross_links, ""))
+        lines.append(
+            "> 提示：多本书同处一个 Obsidian 库时，跨书链接可直接跳转，"
+            "关系图谱会显示书与书之间的思想连接。"
+        )
+    lines.extend(
+        (
+            _GENERATED_END,
+            "",
+            _MANUAL_START,
+            _MANUAL_HEADING,
+            "",
+            _MANUAL_END,
+        )
+    )
     return "\n".join(lines).rstrip() + "\n"
 
 
-# ----------------------------- 校验与扫描 -----------------------------
-
-def _check_name(card: Card, problems: list) -> None:
-    where = f"{card.folder}/{card.name}" if card.folder else card.name
-    if not card.name or not card.name.strip():
-        problems.append(f"卡片缺 name：folder={card.folder!r}")
-        return
-    if card.name != card.name.strip():
-        problems.append(f"卡名首尾有空白，会产生无法点击的双链：{where!r}")
-    bad = sorted(set(card.name) & _UNSAFE_NAME_CHARS)
-    if bad:
-        problems.append(
-            f"卡名含双链/文件名非法字符 {''.join(bad)!r}：{where!r}"
-            f"（文件名即双链锚点，这些字符会被 Obsidian 误解析）"
-        )
-    if card.folder:
-        if card.folder != card.folder.strip():
-            problems.append(f"folder 首尾有空白：{card.folder!r}")
-        if os.path.isabs(card.folder):
-            problems.append(f"folder 不能用绝对路径：{card.folder!r}")
-        if ".." in card.folder.split(os.sep):
-            problems.append(f"folder 不能用 .. 跳出 vault：{card.folder!r}")
-
-
-def scan_library(root: str) -> dict:
-    """
-    扫描一个「读书笔记」库，返回 {笔记名: {所属书目录, ...}}。
-    同名笔记会被多条书目录共享 —— 这正是跨书双链歧义的来源。
-    """
-    stems: dict = {}
-    root = os.path.expanduser(root)
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for fn in filenames:
-            if not fn.endswith(".md"):
-                continue
-            rel = os.path.relpath(dirpath, root)
-            book = rel.split(os.sep)[0] if rel and rel != "." else ""
-            stems.setdefault(fn[:-3], set()).add(book)
-    return stems
-
-
-def _collect_targets(cards, index_sections, cross_links) -> list:
-    """收集本次生成会写进 vault 的所有双链目标。"""
-    targets = []
-    for card in cards:
-        for label, names in (card.links or {}).items():
-            if isinstance(names, str):
-                names = [names]
-            targets.extend(n for n in names if n)
-        targets.extend(a for a in card.nav if a)
-    for _title, rows in index_sections or []:
-        for row in rows:
-            targets.extend(m.strip() for m in _WIKILINK_RE.findall(row))
-    for row in cross_links or []:
-        targets.extend(m.strip() for m in _WIKILINK_RE.findall(row))
-    return targets
-
-
-# ----------------------------- 落盘入口 -----------------------------
-
-def build_vault(base_dir, book_title, index_name, cards,
-                index_intro, index_sections,
-                cross_links=None, source_note=None, index_body=None,
-                dry_run=False, overwrite=True, check_duplicates=True,
-                *, library_dir=None, known_titles=None, strict=False,
-                index_mode="overwrite", tags_in_frontmatter=True,
-                tags_in_body=False):
-    """
-    生成整个 vault：创建目录、写每张卡片、写总索引，最后打印统计。
-
-    dry_run=True 时只打印将写入的文件，不落盘。
-    overwrite=False 时跳过已存在的卡片文件（总索引按 index_mode 处理）。
-    check_duplicates=True 时，本次生成内卡片名重复会抛 ValueError（双链锚点必须唯一）。
-    library_dir 给定时额外检测跨书同名卡，并用库内其它笔记解析跨书双链。
-    strict=True 时把「链接悬空 / 跨书重名」从警告升级为 ValueError。
-
-    返回 BuildReport（str 子类，值等于 base_dir）。
-    """
-    cards = list(cards or [])
-    base_abs = os.path.abspath(os.path.expanduser(str(base_dir)))
-    book_dir = os.path.basename(os.path.normpath(base_abs))
-
-    problems: list = []
-    warnings: list = []
-
-    # ---- 1) 卡名/目录合法性 + 越界防护 ----
-    for card in cards:
-        _check_name(card, problems)
-        target_dir = os.path.join(base_abs, card.folder) if card.folder else base_abs
-        target = os.path.abspath(os.path.join(target_dir, f"{card.name}.md"))
-        try:
-            inside = os.path.commonpath([base_abs, target]) == base_abs
-        except ValueError:                     # 不同盘符/异常路径
-            inside = False
-        if not inside:
-            problems.append(f"卡片路径逃出 vault 根目录：{target!r}（base={base_abs!r}）")
-
-    # ---- 2) 本次生成内重名 + 索引名冲突 ----
-    if check_duplicates:
-        seen = {}
-        for card in cards:
-            key = card.name.strip()
-            if key in seen:
-                problems.append(
-                    f"卡片名重复：'{key}' 已由文件夹 {seen[key]!r} 使用，"
-                    f"无法与文件夹 {card.folder!r} 并存（双链锚点必须唯一）"
-                )
-            seen.setdefault(key, card.folder)
-
-    # 总索引文件名若与某张卡同名，落盘时索引会覆盖那张卡（静默丢内容）
-    if index_name:
-        for card in cards:
-            if card.name.strip() == index_name.strip():
-                problems.append(
-                    f"总索引名 '{index_name}' 与卡片 '{card.name}' 同名，"
-                    f"生成时索引会覆盖该卡片。请给总索引换个名字（如 '{book_title}·总索引'）。"
-                )
-                break
-
-    if problems:
-        raise ValueError("生成前的校验未通过：\n- " + "\n- ".join(problems))
-
-    # ---- 3) 统计 ----
-    counts = {}
-    for card in cards:
-        counts[card.folder or "（根目录）"] = counts.get(card.folder or "（根目录）", 0) + 1
-
-    todo = []
-    for card in cards:
-        target_dir = os.path.join(base_abs, card.folder) if card.folder else base_abs
-        text = render_card(card, index_name,
-                           tags_in_frontmatter=tags_in_frontmatter,
-                           tags_in_body=tags_in_body)
-        todo.append((target_dir, f"{card.name}.md", text))
-
-    if index_body is None:
-        index_body = build_index(index_name, index_intro, index_sections,
-                                 cross_links, source_note)
-    index_path = os.path.join(base_abs, f"{index_name}.md")
-
-    # ---- 4) 双链完整性 + 跨书重名 ----
-    lib_stems = scan_library(library_dir) if library_dir else {}
-    resolvable = {c.name for c in cards} | set(index_name and {index_name} or set())
-    resolvable |= set(known_titles or ())
-    if lib_stems:
-        resolvable |= set(lib_stems)
-
-    unresolved = {}
-    for target in _collect_targets(cards, index_sections, cross_links):
-        if target and target not in resolvable:
-            unresolved[target] = unresolved.get(target, 0) + 1
-    for target in sorted(unresolved):
-        msg = f"双链目标在库内不存在：[[{target}]]（{unresolved[target]} 处）"
-        if target == "双链":
-            msg += " —— 说明性文字请写成 `双链`（反引号），否则会生成幻影节点"
-        warnings.append(msg)
-
-    duplicates = []
-    if lib_stems:
-        for name in sorted({c.name for c in cards}):
-            where = lib_stems.get(name)
-            if not where:
-                continue
-            others = sorted(b for b in where if b and b != book_dir)
-            if others:
-                duplicates.append(f"跨书同名卡：'{name}' 也存在于 {others}（双链会歧义，建议限定名或用 aliases）")
-    warnings.extend(duplicates)
-
-    if strict and warnings:
-        raise ValueError("严格模式下的校验问题：\n- " + "\n- ".join(warnings))
-
-    # ---- 5) 落盘 ----
-    skipped = []
-    existing_index = None
-    if os.path.exists(index_path):
-        try:
-            with open(index_path, encoding="utf-8") as fh:
-                existing_index = fh.read()
-        except OSError:
-            existing_index = None
-
-    if index_mode == "merge" and existing_index:
-        for marker in ("## 🌏 跨书联结", "## 📝 手工笔记"):
-            if marker in existing_index and marker not in index_body:
-                block = _extract_section(existing_index, marker)
-                if block:
-                    index_body = index_body.rstrip() + "\n\n" + block.rstrip() + "\n"
-    elif index_mode == "append" and existing_index and index_body not in existing_index:
-        index_body = existing_index.rstrip() + "\n\n" + index_body
-
-    if dry_run:
-        print(f"[dry-run] 将生成 vault：{base_abs}")
-        for _dir, fname, text in todo:
-            print(f"  {os.path.join(_dir, fname)}  ({len(text)} 字符)")
-        print(f"  {index_path}  ({len(index_body)} 字符)")
-        if warnings:
-            _print_warnings(warnings)
-        return BuildReport(base_abs, written=[], skipped=[], index_path=index_path,
-                           unresolved_links=sorted(unresolved), duplicates=duplicates,
-                           warnings=warnings)
-
-    os.makedirs(base_abs, exist_ok=True)
-    for f in sorted({c.folder for c in cards if c.folder}):
-        os.makedirs(os.path.join(base_abs, f), exist_ok=True)
-
-    written = []
-    for _dir, fname, text in todo:
-        path = os.path.join(_dir, fname)
-        if not overwrite and os.path.exists(path):
-            skipped.append(path)
-            print(f"  ⏭️ 跳过已存在：{path}")
-            continue
-        os.makedirs(_dir, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        written.append(path)
-
-    with open(index_path, "w", encoding="utf-8") as fh:
-        fh.write(index_body)
-    written.append(index_path)
-
-    # ---- 6) 统计输出 ----
-    print(f"《{book_title}》vault 已生成：{base_abs}")
-    for folder, n in sorted(counts.items()):
-        print(f"  {folder}: {n} 张卡片")
-    print(f"  总索引: {index_name}.md")
-    print(f"  合计 {len(written)} 个文件")
-    if skipped:
-        print(f"  跳过 {len(skipped)} 个已存在文件（overwrite=False）")
-    if warnings:
-        _print_warnings(warnings)
-
-    return BuildReport(base_abs, written=written, skipped=skipped, index_path=index_path,
-                       unresolved_links=sorted(unresolved), duplicates=duplicates,
-                       warnings=warnings)
-
-
-def _extract_section(text: str, marker: str) -> str:
-    """从已有 markdown 中取出一个 `## xxx` 小节（含标题行）。"""
+def _section(text: str, heading: str) -> str:
     lines = text.splitlines()
     try:
-        start = next(i for i, ln in enumerate(lines) if ln.strip() == marker)
+        start = next(
+            idx for idx, line in enumerate(lines)
+            if line.strip() == heading
+        )
     except StopIteration:
         return ""
     end = len(lines)
-    for i in range(start + 1, len(lines)):
-        if lines[i].startswith("## "):
-            end = i
+    for idx in range(start + 1, len(lines)):
+        if lines[idx].startswith("## "):
+            end = idx
             break
     return "\n".join(lines[start:end]).strip()
 
 
+def _cross_bullets(text: str) -> list[str]:
+    section = _section(text, _CROSS_HEADING)
+    if not section:
+        return []
+    return [
+        line.rstrip() for line in section.splitlines()[1:]
+        if line.strip() and not line.lstrip().startswith(">")
+    ]
+
+
+def _merge_cross_links(new_lines, existing: str | None) -> list[str]:
+    merged = list(new_lines or [])
+    seen = {line.strip() for line in merged}
+    for line in _cross_bullets(existing or ""):
+        if line.strip() not in seen:
+            merged.append(line)
+            seen.add(line.strip())
+    return merged
+
+
+def _between(text: str, start_marker: str, end_marker: str) -> str:
+    start = text.find(start_marker)
+    if start < 0:
+        return ""
+    start += len(start_marker)
+    end = text.find(end_marker, start)
+    return text[start:end].strip() if end >= 0 else ""
+
+
+def _merge_manual(new: str, existing: str) -> str:
+    old_manual = _between(existing, _MANUAL_START, _MANUAL_END)
+    if not old_manual:
+        old_manual = _section(existing, _MANUAL_HEADING)
+    new_start = new.find(_MANUAL_START)
+    new_end = new.find(_MANUAL_END)
+    if new_start < 0 or new_end < 0:
+        return new
+    if not old_manual:
+        old_manual = f"{_MANUAL_HEADING}\n"
+    interior = f"\n{old_manual.strip()}\n\n"
+    return new[:new_start + len(_MANUAL_START)] + interior + new[new_end:]
+
+
+def _merge_index(existing: str, new: str) -> str:
+    """Preserve manual sections while generated blocks stay replaceable."""
+    if _MANUAL_START in existing and _MANUAL_END in existing:
+        return _merge_manual(new, existing)
+    merged = _merge_manual(new, existing)
+    known = {
+        _CROSS_HEADING,
+        _MANUAL_HEADING,
+        "## 🧭 核心概念",
+        "## 📖 章节卡",
+        "## 📚 按书型浏览",
+    }
+    headings = re.findall(r"(?m)^## .+$", new)
+    extras = []
+    for heading in re.findall(r"(?m)^## .+$", existing):
+        if heading.strip() in known or heading in headings:
+            continue
+        extras.append(_section(existing, heading))
+    if extras:
+        manual = _between(merged, _MANUAL_START, _MANUAL_END)
+        manual = (manual or _MANUAL_HEADING).rstrip() + "\n\n" + "\n\n".join(extras)
+        merged = _merge_manual(merged, f"{_MANUAL_START}\n{manual}\n{_MANUAL_END}")
+    return merged
+
+
+def _canonicalize_cards(cards, book_title: str, index_name: str):
+    book = sanitize_component(book_title)
+    mapping: dict[str, str] = {}
+    names: list[tuple[Card, str]] = []
+    for card in cards:
+        error = validate_name(card.name)
+        if error:
+            raise ValueError(error)
+        anchor = card.name if card.scope == "global" else canonical_book_name(book, card.name)
+        mapping[card.name] = anchor
+        mapping.setdefault(anchor, anchor)
+        names.append((card, anchor))
+
+    mapping[index_name] = index_name
+    canonical_cards = []
+    for card, anchor in names:
+        links = {}
+        for label, targets in (card.links or {}).items():
+            if isinstance(targets, str):
+                targets = [targets]
+            links[label] = [mapping.get(target, target) for target in targets]
+        nav = [mapping.get(target, target) for target in card.nav]
+        sections = [
+            (title, rewrite_wikilink_targets(body, mapping))
+            for title, body in card.sections
+        ]
+        canonical_cards.append(
+            replace(
+                card,
+                name=anchor,
+                sections=tuple(sections),
+                links=links,
+                nav=tuple(nav),
+            )
+        )
+    return canonical_cards, mapping
+
+
+def _rewrite_rows(rows, mapping):
+    return [rewrite_wikilink_targets(row, mapping) for row in rows]
+
+
+def scan_library(root: str) -> dict:
+    """Return {note name: {book directories}} for compatibility."""
+    result: dict[str, set[str]] = {}
+    root = os.path.abspath(os.path.expanduser(root))
+    if not os.path.isdir(root):
+        return result
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+        relative_dir = os.path.relpath(dirpath, root)
+        book = relative_dir.split(os.sep)[0] if relative_dir != "." else ""
+        for filename in filenames:
+            if filename.endswith(".md"):
+                result.setdefault(filename[:-3], set()).add(book)
+    return result
+
+
+def _library_files(root: str) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    root = os.path.abspath(os.path.expanduser(root))
+    if not os.path.isdir(root):
+        return result
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+        for filename in filenames:
+            if filename.endswith(".md"):
+                result.setdefault(filename[:-3], []).append(
+                    os.path.abspath(os.path.join(dirpath, filename))
+                )
+    return result
+
+
+def _inside(root: str, target: str) -> bool:
+    try:
+        return os.path.commonpath([os.path.abspath(root), os.path.abspath(target)]) == os.path.abspath(root)
+    except ValueError:
+        return False
+
+
+def atomic_write_many(items: list[tuple[str, str]]) -> None:
+    """Stage every file first, replace atomically, and roll back on failure."""
+    staged: list[tuple[str, str]] = []
+    backups: dict[str, bytes | None] = {}
+    replaced: list[str] = []
+    try:
+        for path, text in items:
+            parent = os.path.dirname(path)
+            os.makedirs(parent, exist_ok=True)
+            fd, temporary = tempfile.mkstemp(prefix=".reading-notes-", dir=parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            staged.append((path, temporary))
+            if os.path.exists(path):
+                with open(path, "rb") as handle:
+                    backups[path] = handle.read()
+            else:
+                backups[path] = None
+        for path, temporary in staged:
+            os.replace(temporary, path)
+            replaced.append(path)
+    except Exception:
+        for path in reversed(replaced):
+            original = backups.get(path)
+            try:
+                if original is None:
+                    os.unlink(path)
+                else:
+                    with open(path, "wb") as handle:
+                        handle.write(original)
+            except OSError:
+                pass
+        raise
+    finally:
+        for _path, temporary in staged:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+
 def _print_warnings(warnings: Iterable, limit: int = 10) -> None:
     warnings = list(warnings)
-    print(f"  ⚠️ 自检发现 {len(warnings)} 项问题：")
-    for w in warnings[:limit]:
-        print(f"    - {w}")
+    if not warnings:
+        return
+    print(f"  自检发现 {len(warnings)} 项问题：")
+    for warning in warnings[:limit]:
+        print(f"    - {warning}")
     if len(warnings) > limit:
-        print(f"    …… 其余 {len(warnings) - limit} 项见返回值的 .warnings")
+        print(f"    …… 其余 {len(warnings) - limit} 项见返回值")
+
+
+def build_vault(
+    base_dir,
+    book_title,
+    index_name,
+    cards,
+    index_intro,
+    index_sections,
+    cross_links=None,
+    source_note=None,
+    index_body=None,
+    dry_run=False,
+    overwrite=False,
+    check_duplicates=True,
+    *,
+    library_dir=None,
+    known_titles=None,
+    strict=False,
+    index_mode="merge",
+    tags_in_frontmatter=True,
+    tags_in_body=False,
+    allow_legacy_anchors=False,
+):
+    """Build a vault after full preflight; existing content is no-clobber by default."""
+    input_cards = list(cards or [])
+    base_abs = os.path.abspath(os.path.expanduser(str(base_dir)))
+    library_abs = (
+        os.path.abspath(os.path.expanduser(str(library_dir)))
+        if library_dir
+        else None
+    )
+    if library_abs and not _inside(library_abs, base_abs):
+        raise ValueError(
+            f"base_dir 不在 library_dir 内：{base_abs!r} 不属于 {library_abs!r}"
+        )
+    book_key = sanitize_component(book_title)
+    if index_name in {"总索引", "总览", "MOC"}:
+        index_name = canonical_book_name(book_key, index_name)
+    index_error = validate_name(index_name)
+    if index_error:
+        raise ValueError(f"总索引名无效：{index_error}")
+    index_path = os.path.join(base_abs, f"{index_name}.md")
+    if not _inside(base_abs, index_path):
+        raise ValueError(f"总索引路径逃出 vault 根目录：{index_path!r}")
+
+    canonical_cards, mapping = _canonicalize_cards(input_cards, book_key, index_name)
+    problems: list[str] = []
+    warnings: list[str] = []
+    schema_errors: list[str] = []
+    schema_warnings: list[str] = []
+    provenance_issues: list[str] = []
+    migrations: list[str] = []
+
+    for original, canonical in zip(input_cards, canonical_cards):
+        folder_error = validate_folder(original.folder)
+        if folder_error:
+            problems.append(folder_error)
+        if original.scope == "global" and library_abs is None:
+            warnings.append(
+                f"全局概念卡 {canonical.name} 未指定 library_dir，只能落在当前书目录"
+            )
+
+    if check_duplicates:
+        seen = {}
+        for card in canonical_cards:
+            if card.name in seen:
+                problems.append(
+                    f"卡片锚点重复：'{card.name}' 同时来自 {seen[card.name]!r} 和 {card.folder!r}"
+                )
+            seen[card.name] = card.folder
+        if any(card.name == index_name for card in canonical_cards):
+            problems.append(f"总索引名 '{index_name}' 与卡片锚点冲突")
+
+    rows = [
+        (title, _rewrite_rows(section_rows, mapping))
+        for title, section_rows in (index_sections or [])
+    ]
+    links = _rewrite_rows(cross_links or [], mapping)
+    known = {mapping.get(title, title) for title in (known_titles or ())}
+
+    existing_index = None
+    if os.path.exists(index_path):
+        with open(index_path, encoding="utf-8") as handle:
+            existing_index = handle.read()
+    if index_mode == "merge" and existing_index:
+        links = _merge_cross_links(links, existing_index)
+
+    todo: list[tuple[str, str, Card]] = []
+    for card in canonical_cards:
+        if card.scope == "global":
+            global_root = (
+                os.path.join(library_abs, "概念卡")
+                if library_abs
+                else os.path.join(base_abs, "概念卡")
+            )
+            global_folder = card.folder
+            if global_folder == "概念卡":
+                global_folder = ""
+            elif global_folder.startswith("概念卡/"):
+                global_folder = global_folder[len("概念卡/"):]
+            target_dir = (
+                os.path.join(global_root, global_folder)
+                if global_folder
+                else global_root
+            )
+            boundary = library_abs or base_abs
+            fm_book = "跨书概念"
+        else:
+            target_dir = os.path.join(base_abs, card.folder) if card.folder else base_abs
+            boundary = base_abs
+            fm_book = book_key
+        target = os.path.abspath(os.path.join(target_dir, f"{card.name}.md"))
+        if not _inside(boundary, target):
+            problems.append(f"卡片路径越界：{target!r}（边界 {boundary!r}）")
+        text = render_card(
+            card,
+            index_name,
+            tags_in_frontmatter=tags_in_frontmatter,
+            tags_in_body=tags_in_body,
+            book_for_frontmatter=fm_book,
+        )
+        todo.append((target, text, card))
+
+    final_index_body = index_body
+    if final_index_body is None:
+        final_index_body = build_index(
+            index_name,
+            index_intro,
+            rows,
+            links,
+            source_note,
+            book_title=book_key,
+        )
+    elif mappings := mapping:
+        final_index_body = rewrite_wikilink_targets(final_index_body, mappings)
+    if index_mode == "merge" and existing_index:
+        final_index_body = _merge_index(existing_index, final_index_body)
+    elif index_mode == "append" and existing_index and final_index_body not in existing_index:
+        final_index_body = existing_index.rstrip() + "\n\n" + final_index_body
+
+    for path, text, _card in todo:
+        has_fm, data, error = parse_frontmatter(text)
+        if error or not has_fm:
+            schema_errors.append(f"{path}: {error or '缺少 frontmatter'}")
+            continue
+        errors, notes, provenance = validate_frontmatter(data, kind="card")
+        schema_errors.extend(f"{path}: {message}" for message in errors)
+        schema_warnings.extend(f"{path}: {message}" for message in notes)
+        provenance_issues.extend(f"{path}: {message}" for message in provenance)
+    has_fm, data, error = parse_frontmatter(final_index_body)
+    if error or not has_fm:
+        schema_errors.append(f"{index_path}: {error or '缺少 frontmatter'}")
+    else:
+        errors, notes, provenance = validate_frontmatter(data, kind="index")
+        schema_errors.extend(f"{index_path}: {message}" for message in errors)
+        schema_warnings.extend(f"{index_path}: {message}" for message in notes)
+        provenance_issues.extend(f"{index_path}: {message}" for message in provenance)
+
+    if library_abs:
+        existing_files = _library_files(library_abs)
+        current_book_dir = os.path.basename(os.path.normpath(base_abs))
+        for original, card in zip(input_cards, canonical_cards):
+            legacy_paths = existing_files.get(original.name, [])
+            if (
+                card.scope == "book"
+                and original.name != card.name
+                and any(_inside(os.path.join(library_abs, current_book_dir), path) for path in legacy_paths)
+            ):
+                migrations.append(
+                    f"现有旧锚点 [[{original.name}]] 建议迁移到 [[{card.name}]]；未自动改名"
+                )
+        if migrations and not allow_legacy_anchors:
+            problems.extend(
+                f"{message}。请先执行迁移清单，或显式设置 allow_legacy_anchors=True"
+                for message in migrations
+            )
+        resolvable = set(existing_files) | {card.name for card in canonical_cards} | {index_name} | known
+    else:
+        resolvable = {card.name for card in canonical_cards} | {index_name} | known
+
+    unresolved: dict[str, int] = {}
+    markdown_issues = []
+    texts = [(path, text) for path, text, _card in todo] + [(index_path, final_index_body)]
+    for path, text in texts:
+        for token in iter_wikilinks(text):
+            if token.alias_escaped and not token.in_table:
+                markdown_issues.append(
+                    f"{path}:{token.line} 普通正文应写 [[目标|显示名]]，不要写转义竖线"
+                )
+            elif token.display is not None and token.in_table and not token.alias_escaped:
+                markdown_issues.append(
+                    f"{path}:{token.line} 表格内别名应写 [[目标\\|显示名]]，否则竖线会拆列"
+                )
+            if token.target not in resolvable:
+                unresolved[token.target] = unresolved.get(token.target, 0) + 1
+    for target in sorted(unresolved):
+        message = f"双链目标在库内不存在：[[{target}]]（{unresolved[target]} 处）"
+        if target == "双链":
+            message += "；说明性文字请写 `双链`"
+        warnings.append(message)
+
+    duplicates = []
+    if library_abs:
+        existing_files = _library_files(library_abs)
+        for card in canonical_cards:
+            paths = existing_files.get(card.name, [])
+            expected = os.path.abspath(
+                os.path.join(
+                    os.path.join(library_abs, "概念卡") if card.scope == "global"
+                    else os.path.join(library_abs, os.path.basename(os.path.normpath(base_abs))),
+                    (
+                        card.folder[len("概念卡/"):]
+                        if card.scope == "global" and card.folder.startswith("概念卡/")
+                        else ("" if card.scope == "global" and card.folder == "概念卡" else card.folder)
+                    ),
+                    f"{card.name}.md",
+                )
+            )
+            others = [path for path in paths if os.path.abspath(path) != expected]
+            if others:
+                duplicates.append(
+                    f"同名笔记：'{card.name}' 还存在于 {', '.join(others)}"
+                )
+    warnings.extend(duplicates)
+    warnings.extend(migrations)
+    warnings.extend(markdown_issues)
+
+    if problems or schema_errors:
+        details = problems + schema_errors
+        raise ValueError("生成前校验未通过：\n- " + "\n- ".join(details))
+    strict_issues = warnings + schema_warnings + provenance_issues
+    if strict and strict_issues:
+        raise ValueError("严格模式下的校验问题：\n- " + "\n- ".join(strict_issues))
+
+    planned = [(path, text) for path, text, _card in todo] + [(index_path, final_index_body)]
+    skipped = []
+    to_write = []
+    for path, text in planned:
+        is_index = os.path.abspath(path) == os.path.abspath(index_path)
+        if not overwrite and os.path.exists(path) and not is_index:
+            skipped.append(path)
+        elif is_index and os.path.exists(path) and index_mode == "merge":
+            with open(path, encoding="utf-8") as handle:
+                unchanged = handle.read() == text
+            if unchanged:
+                skipped.append(path)
+            else:
+                to_write.append((path, text))
+        else:
+            to_write.append((path, text))
+
+    if dry_run:
+        print(f"[dry-run] 将生成 vault：{base_abs}")
+        for path, text in planned:
+            state = "跳过" if path in skipped else "写入"
+            print(f"  [{state}] {path} ({len(text)} 字符)")
+        _print_warnings(warnings + schema_warnings + provenance_issues)
+        return BuildReport(
+            base_abs,
+            index_path=index_path,
+            unresolved_links=sorted(unresolved),
+            duplicates=duplicates,
+            warnings=warnings,
+            schema_warnings=schema_warnings,
+            provenance_issues=provenance_issues,
+            migrations=migrations,
+        )
+
+    atomic_write_many(to_write)
+    written = [path for path, _text in to_write]
+    print(f"《{book_title}》vault 已生成：{base_abs}")
+    print(f"  写入 {len(written)} 个文件，保留 {len(skipped)} 个已有文件")
+    print(f"  总索引: {index_name}.md")
+    _print_warnings(warnings + schema_warnings + provenance_issues)
+    return BuildReport(
+        base_abs,
+        written=written,
+        skipped=skipped,
+        index_path=index_path,
+        unresolved_links=sorted(unresolved),
+        duplicates=duplicates,
+        warnings=warnings,
+        schema_warnings=schema_warnings,
+        provenance_issues=provenance_issues,
+        migrations=migrations,
+    )

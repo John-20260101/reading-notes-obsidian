@@ -1,7 +1,7 @@
 {
   "skill_name": "reading-notes-obsidian",
-  "version": 3,
-  "grading": "每个 eval 带 rubric（must_identify / must_not_claim），用于 LLM-as-judge；确定性回归由 `python3 evals/run_smoke.py` 负责（YAML 往返、路径安全、双链完整性、跨书同名、dry_run/merge、link_audit、库级 MOC）。新增行为：生成后必跑 link_audit 并汇报自检结果。",
+  "version": 4,
+  "grading": "每个 eval 带 rubric（must_identify / must_not_claim），用于 LLM-as-judge；确定性回归由 `python3 evals/run_smoke.py` 负责（YAML、路径注入、唯一书名锚点、全局概念、默认不覆盖、生成/手工分区、旧联接合并、原子回滚、Markdown 代码与表格语境、schema/来源字段、迁移清单、link_audit、库级 MOC）。LLM rubric 不承担文件安全、链接结构和 schema 正确性。",
   "evals": [
     {
       "id": 1,
